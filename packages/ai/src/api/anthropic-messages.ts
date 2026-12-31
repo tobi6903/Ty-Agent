@@ -13,17 +13,51 @@ import type {
     ThinkingContent,
     ToolCall,
     ToolResultMessage,
-} from "../types.ts"
+} from "../types.js"
 import { AssistantMessageEventStream, EventStream } from "../utils/event-stream.js";
 import { isOAuthToken, readClaudeOAuthToken } from "../auth/credentials.js";
 
-function convertMessages(messages: Message[]): Anthropic.MessageParam[] {
+/** Ids made by other providers may hold characters this API refuses. */
+const safeId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/g, "_")
+
+/**
+ * The SDK does not always notice a cancel: not while it waits to retry a busy
+ * server, and not always while it waits for the first words of a reply. Without
+ * this, Ctrl+C could seem to do nothing. It stops waiting at once.
+ */
+function unlessAborted<T>(signal: AbortSignal | undefined, work: PromiseLike<T>): Promise<T> {
+    return new Promise((resolve, reject) => {
+        const abort = () => reject(new Error("Request was aborted."))
+        if (signal?.aborted) abort()
+        else signal?.addEventListener("abort", abort, { once: true })
+        work.then(resolve, reject)
+        work.then(() => signal?.removeEventListener("abort", abort), () => signal?.removeEventListener("abort", abort))
+    })
+}
+
+async function* untilAborted<T>(signal: AbortSignal | undefined, source: AsyncIterable<T>): AsyncGenerator<T> {
+    const iterator = source[Symbol.asyncIterator]()
+    while (true) {
+        const next = await unlessAborted(signal, iterator.next())
+        if (next.done) return
+        yield next.value
+    }
+}
+
+export function convertMessages(messages: Message[], modelId: string): Anthropic.MessageParam[] {
     const result: Anthropic.MessageParam[] = []
 
+    // The API expects all results of one turn in a single user message.
+    function pushUser(blocks: Anthropic.ContentBlockParam[]) {
+        const last = result[result.length - 1]
+        if (last?.role === "user") (last.content as Anthropic.ContentBlockParam[]).push(...blocks)
+        else result.push({ role: "user", content: blocks })
+    }
+
     for (const msg of messages) {
-        if (msg.role === "user") { // input to user
-            const content = typeof msg.content === "string"
-                ? msg.content  // only string
+        if (msg.role === "user") {
+            pushUser(typeof msg.content === "string"
+                ? [{ type: "text", text: msg.content }]
                 : msg.content.map(block =>
                     block.type === "text"
                         ? { type: "text" as const, text: block.text }
@@ -35,25 +69,29 @@ function convertMessages(messages: Message[]): Anthropic.MessageParam[] {
                                 data: block.data,
                             },
                         }
-                )
-
-            result.push({ role: "user", content })
+                ))
 
         } else if (msg.role === "assistant") {
             const blocks: Anthropic.ContentBlockParam[] = []
             for (const block of msg.content) {
                 if (block.type === "text") {
-                    blocks.push({ type: "text", text: block.text })
+                    if (block.text) blocks.push({ type: "text", text: block.text })
                 } else if (block.type === "thinking") {
-                    blocks.push({
-                        type: "thinking",
-                        thinking: block.thinking,
-                        signature: (block as any).thinkingSignature ?? "",
-                    } as any)
+                    // Signatures belong to the model that produced them.
+                    if (msg.model !== modelId) continue
+                    if (block.redactedData) {
+                        blocks.push({ type: "redacted_thinking", data: block.redactedData } as any)
+                    } else if (block.thinkingSignature) {
+                        blocks.push({
+                            type: "thinking",
+                            thinking: block.thinking,
+                            signature: block.thinkingSignature,
+                        } as any)
+                    }
                 } else if (block.type === "toolCall") {
                     blocks.push({
                         type: "tool_use",
-                        id: block.id,
+                        id: safeId(block.id),
                         name: block.name,
                         input: block.arguments ?? {}
                     })
@@ -63,20 +101,15 @@ function convertMessages(messages: Message[]): Anthropic.MessageParam[] {
             if (blocks.length > 0) result.push({ role: "assistant", content: blocks })
 
         } else if (msg.role === "toolResult") {
-            result.push({
-                role: "user",
-                content: [
-                    {
-                        type: "tool_result",
-                        tool_use_id: msg.toolCallId,
-                        content: msg.content.map(c => ({
-                            type: "text" as const,
-                            text: (c as TextContent).text
-                        })),
-                        is_error: msg.isError
-                    },
-                ],
-            })
+            pushUser([{
+                type: "tool_result",
+                tool_use_id: safeId(msg.toolCallId),
+                content: msg.content.map(c => ({
+                    type: "text" as const,
+                    text: (c as TextContent).text
+                })),
+                is_error: msg.isError
+            }])
         }
     }
 
@@ -143,7 +176,7 @@ export const stream: StreamFunction = (
 
                 const token = process.env.ANTHROPIC_API_KEY ?? readClaudeOAuthToken()
                 if (!token) throw new Error(
-                    "No auth found. Set ANTHROPIC_API_KEY or log in via Claude Code."
+                    "No auth found. Set ANTHROPIC_API_KEY or log in with pi."
                 )
 
                 // const client = new Anthropic({ apiKey: apiKey, baseURL: model.baseUrl })
@@ -165,21 +198,28 @@ export const stream: StreamFunction = (
 
                 eventStream.push({ type: "start", partial: output })
 
-                const sdkStream = await client.messages.create({
+                const sdkStream = await unlessAborted(options?.signal, client.messages.create({
                     model: model.id,
-                    system: context.systemPrompt,
-                    messages: convertMessages(context.messages),
+                    // Caching: repeated input is billed at a fraction of the price.
+                    // The top-level field moves a cache point to the end of the
+                    // conversation; the one on the system prompt lets new
+                    // conversations reuse the tools and instructions.
+                    ...({ cache_control: { type: "ephemeral" } } as {}),
+                    system: context.systemPrompt
+                        ? [{ type: "text" as const, text: context.systemPrompt, cache_control: { type: "ephemeral" as const } }]
+                        : undefined,
+                    messages: convertMessages(context.messages, model.id),
                     tools: convertTools(context.tools),
                     max_tokens: options?.maxTokens ?? model.maxTokens,
                     stream: true,
                 }, {
                     signal: options?.signal
                     //signal is an AbortSignal — a standard JavaScript mechanism to cancel an in-progress async operation.
-                })
+                }))
                 type Block = (TextContent | ThinkingContent | (ToolCall & { partialJson: string })) & { index: number }
 
                 const blocks = output.content as Block[]
-                for await (const event of sdkStream) {
+                for await (const event of untilAborted(options?.signal, sdkStream)) {
                     if (event.type === "message_start") {
                         output.usage.input = event.message.usage.input_tokens ?? 0
                         output.usage.output = event.message.usage.output_tokens ?? 0
@@ -198,6 +238,11 @@ export const stream: StreamFunction = (
                             const block: Block = { type: "thinking", thinking: "", index: event.index }
                             output.content.push(block)
                             eventStream.push({ type: "thinking_delta", contentIndex: output.content.length - 1, delta: "", partial: output })
+                        } else if ((event.content_block as any).type === "redacted_thinking") {
+                            output.content.push({
+                                type: "thinking", thinking: "",
+                                redactedData: (event.content_block as any).data, index: event.index,
+                            } as Block)
                         } else if (event.content_block.type === "tool_use") {
                             const block: Block = {
                                 type: "toolCall",
@@ -223,6 +268,9 @@ export const stream: StreamFunction = (
                         } else if (event.delta.type === "thinking_delta" && block?.type === "thinking") {
                             block.thinking += event.delta.thinking
                             eventStream.push({ type: "thinking_delta", contentIndex: idx, delta: event.delta.thinking, partial: output })
+
+                        } else if ((event.delta as any).type === "signature_delta" && block?.type === "thinking") {
+                            block.thinkingSignature = (block.thinkingSignature ?? "") + (event.delta as any).signature
 
                         } else if (event.delta.type === "input_json_delta" && block?.type === "toolCall") {
                             block.partialJson += event.delta.partial_json
@@ -258,6 +306,16 @@ export const stream: StreamFunction = (
                 if (output.stopReason === "pending") {
                     throw new Error("Stream ended without a stop reason")
                 }
+
+                // Model prices are in dollars per million tokens.
+                const { usage } = output
+                const long = model.longPrompt && usage.input + usage.cacheRead + usage.cacheWrite > model.longPrompt.above
+                const price = long ? model.longPrompt!.cost : model.cost
+                usage.cost.input = usage.input * price.input / 1_000_000
+                usage.cost.output = usage.output * price.output / 1_000_000
+                usage.cost.cacheRead = usage.cacheRead * price.cacheRead / 1_000_000
+                usage.cost.cacheWrite = usage.cacheWrite * price.cacheWrite / 1_000_000
+                usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite
 
                 eventStream.push({ type: "done", reason: output.stopReason as any, message: output })
                 eventStream.end(output)

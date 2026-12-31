@@ -2,7 +2,7 @@
 export type KnownApi = "anthropic-messages" | "openai-completions"
 export type Api = KnownApi | (string & {}) //also preserves KnownApi
 
-export type KnownProvider = "anthropic" | "openai"
+export type KnownProvider = "anthropic" | "openai" | "gemini" | "groq"
 export type ProviderId = KnownProvider | string //basically a string
 
 export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "aborted"
@@ -17,7 +17,10 @@ export interface TextContent {
 export interface ThinkingContent {
     type: "thinking"
     thinking: string
-
+    /** Returned by the API; must be sent back unchanged on the next request. */
+    thinkingSignature?: string
+    /** Set for thinking blocks the API returns encrypted. */
+    redactedData?: string
 }
 
 export interface ImageContent {
@@ -31,6 +34,8 @@ export interface ToolCall {
     id: string
     name: string
     arguments: Record<string, any>
+    /** Data from the provider that must be sent back with the call. */
+    extra?: unknown
 }
 
 export interface Usage {
@@ -128,6 +133,8 @@ export interface Model<TApi extends Api = Api> {
     contextWindow: number
     maxTokens: number
     cost: ModelCost
+    /** A higher price for requests with more input than `above` tokens. */
+    longPrompt?: { above: number; cost: ModelCost }
     input: ("text" | "image")[]
     reasoning: boolean
 }

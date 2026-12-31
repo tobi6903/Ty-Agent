@@ -65,6 +65,6 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
     }
 }
 
-import type { AssistantMessage, AssistantMessageEvent } from "../types"
+import type { AssistantMessage, AssistantMessageEvent } from "../types.js"
 
 export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> { }

@@ -1,6 +1,7 @@
 import type {
     AssistantMessage,
     AssistantMessageEvent,
+    Message,
     Model,
     Context,
     StreamFunction,
@@ -38,10 +39,16 @@ export interface AgentConfig {
     tools?: AgentTool[]
     maxTokens?: number
     signal?: AbortSignal
+    /** Called before each tool runs. False or a reason blocks the call. */
+    approve?(toolCall: AgentToolCall): Promise<boolean | string>
+    maxTurns?: number
+    /** Called before each request. Returned messages replace the conversation. */
+    prepare?(messages: Message[]): Promise<Message[] | undefined>
 }
 
 export type AgentEvent =
     | { type: "agent_start" }
+    | { type: "message"; message: Message }
     | { type: "turn_start" }
     | { type: "message_start"; message: AssistantMessage }
     | { type: "message_update"; event: AssistantMessageEvent; message: AssistantMessage }

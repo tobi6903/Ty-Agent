@@ -1,0 +1,10 @@
+{
+    "name": "@ty-agent/cli",
+    "version": "0.1.0",
+    "type": "module",
+    "main": "./src/main.ts",
+    "dependencies": {
+        "@ty-agent/agent": "*",
+        "@ty-agent/ai": "*"
+    }
+}

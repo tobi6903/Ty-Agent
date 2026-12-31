@@ -1,0 +1,10 @@
+#!/bin/sh
+# Starts Ty on the current folder. Link it onto your PATH to use it anywhere.
+self="$0"
+while [ -L "$self" ]; do
+    link=$(readlink "$self")
+    case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+root=$(cd "$(dirname "$self")/.." && pwd)
+unset INIT_CWD
+exec npx --yes tsx "$root/packages/cli/src/main.ts" "$@"

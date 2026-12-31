@@ -1,4 +1,4 @@
-export { agentLoop } from "./agent-loop.js"
+export { agentLoop, repairHistory } from "./agent-loop.js"
 export type {
     AgentConfig,
     AgentEvent,
@@ -6,4 +6,4 @@ export type {
     AgentToolCall,
     AgentToolResult,
     ToolExecutionMode,
-} from "./types.ts"
+} from "./types.js"

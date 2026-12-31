@@ -8,8 +8,11 @@
     "packages/*"
   ],
   "scripts": {
+    "start": "npx tsx packages/cli/src/main.ts",
+    "test": "npx tsx --test packages/cli/test/*.test.ts",
     "build": "npm run build --workspaces --if-present",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc -p tsconfig.check.json",
+    "eval": "npx tsx packages/cli/src/eval/eval.ts"
   },
   "engines": {
     "node": ">=22.0.0"
@@ -20,5 +23,8 @@
     "@types/node": "^26.2.0",
     "biome": "^0.3.3",
     "typescript": "^7.0.2"
+  },
+  "bin": {
+    "ty": "bin/ty"
   }
 }
