@@ -34,3 +34,6 @@ export { anthropicProvider, getAnthropicModel } from "./providers/anthropic.js"
 
 // Anthropic stream function (if someone wants to use it directly)
 export { stream as anthropicStream } from "./api/anthropic-messages.js"
+
+// All providers
+export { allModels, getModel, streamModel } from "./models.js"

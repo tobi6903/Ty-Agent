@@ -37,7 +37,7 @@ function buildContext(
 async function executeTool(
     toolCall: AgentToolCall,
     tools: AgentTool[],
-    signal?: AbortSignal,
+    config: AgentConfig,
 ): Promise<AgentToolResult> {
     const tool = tools.find(t => t.name === toolCall.name)
 
@@ -51,7 +51,11 @@ async function executeTool(
     }
 
     try {
-        const content = await tool.execute(toolCall.arguments, signal)
+        config.signal?.throwIfAborted()
+        const verdict = config.approve ? await config.approve(toolCall) : true
+        config.signal?.throwIfAborted()
+        if (verdict !== true) throw new Error(verdict || "The user declined this tool call.")
+        const content = await tool.execute(toolCall.arguments, config.signal)
         return { toolCallId: toolCall.id, toolName: toolCall.name, content, isError: false }
     } catch (err) {
         return {
@@ -65,10 +69,10 @@ async function executeTool(
 
 async function executeToolCalls(
     toolCalls: AgentToolCall[],
-    tools: AgentTool[],
+    config: AgentConfig,
     emit: Emit,
-    signal?: AbortSignal
 ): Promise<ToolResultMessage[]> {
+    const tools = config.tools ?? []
 
     const hasSequential = toolCalls.some(tc => {
         const tool = tools.find(t => t.name === tc.name)
@@ -84,53 +88,102 @@ async function executeToolCalls(
     if (hasSequential) {
         results = []
         for (const tc of toolCalls) {
-            const result = await executeTool(tc, tools, signal)
+            const result = await executeTool(tc, tools, config)
             emit({ type: "tool_end", toolCall: tc, result })
             results.push(result)
         }
     } else {
         results = await Promise.all(
             toolCalls.map(async tc => {
-                const result = await executeTool(tc, tools, signal)
+                const result = await executeTool(tc, tools, config)
                 emit({ type: "tool_end", toolCall: tc, result })
                 return result
             })
         )
     }
 
-    return results.map(r => ({
-        role: "toolResult" as const,
-        toolCallId: r.toolCallId,
-        toolName: r.toolName,
-        content: [{ type: "text" as const, text: r.content }],
-        isError: r.isError,
-        timestamp: Date.now(),
-    }))
+    return results.map(toResultMessage)
 }
 
 
+function toResultMessage(r: AgentToolResult): ToolResultMessage {
+    return {
+        role: "toolResult",
+        toolCallId: r.toolCallId,
+        toolName: r.toolName,
+        content: [{ type: "text", text: r.content }],
+        isError: r.isError,
+        timestamp: Date.now(),
+    }
+}
+
+/**
+ * The API rejects a history in which a tool call has no result, which happens
+ * if the process dies while a tool is running. Fills in the missing results.
+ */
+export function repairHistory(messages: Message[]): Message[] {
+    const answered = new Set(messages.flatMap(m => m.role === "toolResult" ? [m.toolCallId] : []))
+    const repaired: Message[] = []
+    let missing: ToolResultMessage[] = []
+
+    for (const message of messages) {
+        if (message.role !== "toolResult") {
+            repaired.push(...missing)
+            missing = []
+        }
+        repaired.push(message)
+        if (message.role !== "assistant") continue
+        for (const c of message.content) {
+            if (c.type !== "toolCall" || answered.has(c.id)) continue
+            missing.push(toResultMessage({
+                toolCallId: c.id,
+                toolName: c.name,
+                content: "Interrupted before a result was recorded. The tool may or may not have run.",
+                isError: true,
+            }))
+        }
+    }
+    return [...repaired, ...missing]
+}
+
+/**
+ * Runs the model and its tools until it stops. `history` must end with the new
+ * user message; it is not modified. Returns the messages added by this run,
+ * and emits a "message" event for each one as soon as it is complete.
+ */
 export async function agentLoop(
-    userMessage: string,
+    history: Message[],
     config: AgentConfig,
     streamFn: (model: any, context: Context, options?: any) =>
         AsyncIterable<AssistantMessageEvent>,
     emit: Emit
-): Promise<AssistantMessage[]> {
+): Promise<Message[]> {
 
-    const messages: Message[] = [
-        { role: "user", content: userMessage, timestamp: Date.now() },
-    ]
+    let messages: Message[] = [...history]
+    const added: Message[] = []
+    const maxTurns = config.maxTurns ?? 50
 
-    const allAssistantMessages: AssistantMessage[] = []
+    function append(message: Message) {
+        messages.push(message)
+        added.push(message)
+        emit({ type: "message", message })
+    }
+
+    function finish(error?: string): Message[] {
+        if (error) emit({ type: "error", error })
+        emit({ type: "agent_end", messages: added.filter(m => m.role === "assistant") })
+        return added
+    }
 
     emit({ type: "agent_start" })
 
-    while (true) {
+    for (let turn = 0; turn < maxTurns; turn++) {
+        if (config.signal?.aborted) return finish("Interrupted")
+        const replaced = await config.prepare?.(messages)
+        if (replaced) messages = [...replaced]
         emit({ type: "turn_start" })
 
-        const context = buildContext(messages, config)
-
-        const eventStream = streamFn(config.model, context, {
+        const eventStream = streamFn(config.model, buildContext(messages, config), {
             maxTokens: config.maxTokens,
             signal: config.signal
         })
@@ -141,65 +194,40 @@ export async function agentLoop(
             if (event.type === "start") {
                 assistantMessage = event.partial
                 emit({ type: "message_start", message: assistantMessage })
-
-            } else if (
-                event.type === "text_delta" ||
-                event.type === "thinking_delta" ||
-                event.type === "toolcall_start" ||
-                event.type === "toolcall_delta" ||
-                event.type === "toolcall_end"
-            ) {
-                assistantMessage = event.partial
-                emit({ type: "message_update", event, message: assistantMessage })
-
             } else if (event.type === "done") {
                 assistantMessage = event.message
-
             } else if (event.type === "error") {
-                assistantMessage = event.error
-                emit({ type: "error", error: assistantMessage.errorMessage ?? "Unknown error" })
-                emit({ type: "agent_end", messages: allAssistantMessages })
-
-                return allAssistantMessages
+                // Partial replies are not kept: they may hold half-written tool calls.
+                return finish(event.error.errorMessage ?? "Unknown error")
+            } else {
+                assistantMessage = event.partial
+                emit({ type: "message_update", event, message: assistantMessage })
             }
         }
-        if (!assistantMessage) break
+        if (!assistantMessage) return finish("The model returned nothing")
 
-        messages.push(assistantMessage)
-        allAssistantMessages.push(assistantMessage)
-
+        append(assistantMessage)
         emit({ type: "turn_end", message: assistantMessage })
 
-        if (assistantMessage.stopReason === "stop" ||
-            assistantMessage.stopReason === "length") {
-            break
-        }
-        if (assistantMessage.stopReason === "toolUse") {
-            const toolCalls = assistantMessage.content
-                .filter(c => c.type === "toolCall")
-                .map(c => c as AgentToolCall)
+        const toolCalls = assistantMessage.content.filter(c => c.type === "toolCall")
 
-            if (toolCalls.length === 0) break
-
-            const toolResultMessages = await executeToolCalls(
-                toolCalls,
-                config.tools ?? [],
-                emit,
-                config.signal,
-            )
-
-            for (const result of toolResultMessages) {
-                messages.push(result)
+        if (assistantMessage.stopReason !== "toolUse") {
+            // Every tool call needs a result, even one cut off by the token limit.
+            for (const c of toolCalls) {
+                append(toResultMessage({
+                    toolCallId: c.id, toolName: c.name,
+                    content: "Not run: the reply was cut off.", isError: true,
+                }))
             }
-            continue
+            return finish(assistantMessage.stopReason === "length"
+                ? "Reply cut off at the output token limit" : undefined)
         }
-        break
+        if (toolCalls.length === 0) return finish()
 
+        for (const result of await executeToolCalls(toolCalls, config, emit)) {
+            append(result)
+        }
     }
 
-    emit({ type: "agent_end", messages: allAssistantMessages })
-    return allAssistantMessages
+    return finish(`Stopped after ${maxTurns} turns`)
 }
-
-
-

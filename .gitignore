@@ -1,0 +1,5 @@
+node_modules/
+dist/
+
+# Reference copy of another project, not part of Ty-agent
+pi-main/
