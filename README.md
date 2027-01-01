@@ -164,7 +164,4 @@ Inside `packages/cli/src`:
 | `proof/` | Proof of done, `/race` and stuck detection |
 | `extensions/` | MCP, your own commands and skills, `AGENTS.md` |
 | `eval/` | Evaluation tasks and runner |
-
-## Credits
-
-The model layer follows the design of [pi](https://pi.dev) by Earendil Inc., used under the MIT License. See [NOTICE](NOTICE).
+ 
